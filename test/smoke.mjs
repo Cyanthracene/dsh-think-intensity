@@ -1268,6 +1268,7 @@ const burstView = loadView();
         endDrag: () => {},
         cycleEffectMode: () => {},
         toggleEffect: () => {},
+        setEffectGain: () => {},
       };
     };
     const chipsOf = (tree) => {
@@ -1338,6 +1339,50 @@ const burstView = loadView();
     check(findChip(offPanel, 'motes')['data-suppressed'] === 'true', 'in off mode a ticked key must be drawn suppressed');
     check(findChip(offPanel, 'motes')['data-on'] === 'true', 'in off mode the tick must survive');
     check(findChip(offPanel, 'mode')['data-on'] === 'false', 'the mode key must read as off');
+
+    // The brightness slider: rendered with the saved value, wired to its own setter, and
+    // COERCED before it is reported — a range input hands over a string.
+    const nodesOf = (tree) => {
+      const found = [];
+      const walk = (node) => {
+        if (!node || typeof node !== 'object') return;
+        found.push(node);
+        (node.children || []).forEach(walk);
+      };
+      walk(tree);
+      return found;
+    };
+    let askedGain = null;
+    const gainPanel = render(sw.IntensityPanel, {
+      ctl: Object.assign(makeCtl('default'), {
+        effects: Object.assign(sw.defaultEffectSettings(), { gain: 0.45 }),
+        setEffectGain: (value) => { askedGain = value; },
+      }),
+      readoutText: 'max',
+    });
+    // The panel also renders the intensity rail, which is itself an `input[type=range]`, so
+    // the brightness slider is selected by its own class rather than by being the first range.
+    const rangeInputs = nodesOf(gainPanel).filter((node) => node.type === 'input' && node.props && node.props.type === 'range');
+    const slider = rangeInputs.find((node) => String(node.props.className || '').indexOf('ti-gain-range') >= 0);
+    check(rangeInputs.length >= 2, 'the brightness control must be its own range input, beside the intensity rail');
+    check(slider !== undefined, 'the panel must render a range input for the brightness');
+    if (slider !== undefined) {
+      console.log('brightness slider      :', slider.props.min, '->', slider.props.max, 'step', slider.props.step, 'value', slider.props.value);
+      check(slider.props.value === '0.45', `the slider must show the saved brightness, saw ${slider.props.value}`);
+      check(slider.props.min === String(sw.GAIN_MIN) && slider.props.max === String(sw.GAIN_MAX),
+        'the slider must span the declared bounds');
+      slider.props.onChange({ target: { value: '0.8' } });
+      check(askedGain === 0.8, `the slider must report a number, saw ${String(askedGain)}`);
+    }
+    // A control that reports nothing would be a dead slider on a controller built before it
+    // existed: the readout must fall back to 100% rather than print NaN.
+    const legacyPanel = render(sw.IntensityPanel, {
+      ctl: Object.assign(makeCtl('default'), { effects: { mode: 'default', motes: true, rings: true, sweeps: true, aurora: true, burst: true } }),
+      readoutText: 'max',
+    });
+    const legacySlider = nodesOf(legacyPanel).find((node) => node.type === 'input' && node.props && String(node.props.className || '').indexOf('ti-gain-range') >= 0);
+    check(legacySlider !== undefined && legacySlider.props.value === String(sw.GAIN_DEFAULT),
+      'settings without a brightness must render the slider at the calm default');
   }
 
   // Settings must survive a round trip through JSON, including garbage and the old shape.
@@ -1351,6 +1396,50 @@ const burstView = loadView();
   // Migration: settings saved before the mode existed carried a boolean `all`.
   check(sw.normalizeEffectSettings({ all: false }).mode === 'off', 'a legacy all:false must migrate to off mode');
   check(sw.normalizeEffectSettings({ all: true }).mode === 'default', 'a legacy all:true must migrate to default mode');
+
+  // ── the brightness slider ────────────────────────────────────────────────
+  //
+  // It is a multiplier, not a fourth mode, and it owns exactly one writer: `applyAmbientGain`
+  // touches `--ti-amb-gain` and nothing else. The plan path must stay unaware of it, or every
+  // slider step would rebuild the pools and fire a trace event — a drag would re-pop the effect
+  // instead of dimming it, which is the bug this split exists to prevent.
+  {
+    console.log('gain default / bounds :', sw.GAIN_DEFAULT, '/', sw.GAIN_MIN, '..', sw.GAIN_MAX, 'step', sw.GAIN_STEP);
+    check(sw.defaultEffectSettings().gain === sw.GAIN_DEFAULT, 'the brightness must default to the calm default, not 100%');
+    check(sw.GAIN_DEFAULT > sw.GAIN_MIN && sw.GAIN_DEFAULT <= sw.GAIN_MAX, 'the default must sit inside its own range');
+    check(sw.coerceGain(0.5) === 0.5, 'a mid-range brightness must survive coercion');
+    check(sw.coerceGain(0) === sw.GAIN_MIN, 'a brightness below the floor must clamp to the floor, not to zero');
+    check(sw.coerceGain(-3) === sw.GAIN_MIN, 'a negative brightness must clamp to the floor');
+    check(sw.coerceGain(9) === sw.GAIN_MAX, 'a brightness above the ceiling must clamp to the ceiling');
+    check(sw.coerceGain('nope') === sw.GAIN_DEFAULT, 'junk must fall back to the default brightness');
+    check(sw.coerceGain(undefined) === sw.GAIN_DEFAULT, 'a missing brightness must mean the default, not full strength');
+    check(sw.coerceGain('0.4') === 0.4, 'a numeric string from the range input must be usable');
+    check(sw.GAIN_MIN > 0, 'the floor must stay above zero: "off" belongs to the mode key alone');
+    // Stored settings carry it, a stored out-of-range value is clamped, and settings written
+    // BEFORE the slider existed must land on the same look as a fresh install.
+    check(sw.normalizeEffectSettings({ gain: 0.35 }).gain === 0.35, 'a stored brightness must round trip');
+    check(sw.normalizeEffectSettings({ gain: 99 }).gain === sw.GAIN_MAX, 'a stored brightness must be clamped on read');
+    check(sw.normalizeEffectSettings({}).gain === sw.GAIN_DEFAULT, 'settings saved before the slider existed must read as the default');
+    // The split: the brightness writer owns the property, and the plan path leaves it alone.
+    const gainHost = sw.createAmbientHost();
+    documentRoot.appendChild(gainHost);
+    const gainPlan = sw.ambientPlan(4, 4);
+    sw.applyAmbientGain(gainHost, 0.4);
+    check(gainHost.style.getPropertyValue('--ti-amb-gain') === '0.4',
+      `applyAmbientGain must write the brightness, saw ${gainHost.style.getPropertyValue('--ti-amb-gain')}`);
+    sw.applyAmbientGain(gainHost, 99);
+    check(gainHost.style.getPropertyValue('--ti-amb-gain') === String(sw.GAIN_MAX),
+      'the host must never receive an out-of-range brightness');
+    sw.applyAmbientGain(gainHost, undefined);
+    check(gainHost.style.getPropertyValue('--ti-amb-gain') === String(sw.GAIN_DEFAULT),
+      'a missing brightness must fall back to the default on the host');
+    const painted = gainHost.style.getPropertyValue('--ti-amb-gain');
+    sw.applyAmbient(gainHost, gainPlan, 'g', 'default');
+    check(gainHost.style.getPropertyValue('--ti-amb-gain') === painted,
+      'applying a plan must never touch the brightness, or a level change would undo the slider');
+    check(sw.ambientSignature(gainPlan, 'g') === sw.ambientSignature(gainPlan, 'g', undefined, 0.6),
+      'the brightness must stay OUT of the dependency key: the plan path must not re-run for it');
+  }
 
   // The panel must render the mode key and the sub-keys as real buttons, and a sub-key
   // must expose the THREE facts separately: ticked, rendering, and suppressed-by-mode.
@@ -1394,9 +1483,15 @@ const burstView = loadView();
   for (const name of ['ti-amb-mote', 'ti-amb-ring', 'ti-amb-sweep', 'ti-amb-drift']) {
     check(css.indexOf('@keyframes ' + name) >= 0, `${name} must own keyframes`);
   }
-  // The two load-bearing style facts: z-index 0 hides the effect under the shell's
-  // opaque surfaces, and a blend mode multiplies the colour away on a dark panel.
-  check(/\.ti-amb\{[^}]*z-index:1/.test(css), 'the effect must sit one step above the base layer, not under the panels');
+  // The load-bearing style facts: the aura sits one step above the base layer (a 0 would put
+  // it under the shell's opaque surfaces, where it is merely covered), the brightness slider
+  // reaches it as a host-level multiplier, and a blend mode multiplies the colour away on a
+  // dark panel.
+  check(/\.ti-amb\{[^}]*z-index:var\(--ti-amb-z,1\)/.test(css),
+    'the aura must default to one step above the base layer, with --ti-amb-z as the way under a scene');
+  check(/\.ti-amb\[data-on='true'\]\{opacity:var\(--ti-amb-gain,\.5\)\}/.test(css),
+    'the host opacity must be the brightness slider, falling back to the calm default');
+  check(css.indexOf('.ti-gain-range') >= 0, 'the brightness control must have styling');
   check(!/\.ti-amb\{[^}]*mix-blend-mode/.test(css), 'the host must not blend');
   // Reduced motion must keep the shapes visible and only stop the travel.
   const reducedBlock = (css.match(/@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\}\}/) || [''])[0];
